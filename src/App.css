@@ -190,3 +190,7 @@ body {
 .analysis-box li {
   margin-bottom: 6px;
 }
+
+h1, h2 {
+  color: #111827;
+}

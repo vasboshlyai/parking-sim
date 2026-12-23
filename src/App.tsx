@@ -1,111 +1,355 @@
 import { useEffect, useState } from 'react';
+import {
+  DEFAULT_SETTINGS,
+  type ParkingSpot,
+  type QueuedCar,
+  type SimulationSettings,
+} from './types/parking';
 import './App.css';
 
-interface ParkingSpot {
-  id: number;
-  remainingSeconds: number; // 0 — свободно, > 0 — занято
+const STORAGE_KEY = 'parking_sim_settings_v1';
+
+type ActiveTab = 'simulation' | 'settings';
+type TrafficMode = 'normal' | 'rush';
+
+interface SimState {
+  elapsedSec: number;
+  nextArrivalSec: number;
+  nextCarId: number;
+  spots: ParkingSpot[];
+  queue: QueuedCar[];
+  acceptedCount: number; // принятые на парковку (сразу или из очереди)
+  completedCount: number; // завершившие стоянку и оплатившие
+  entryRejectedCount: number; // отказы при въезде (очередь заполнена)
+  queueLeftCount: number; // уходы после истечения ожидания в очереди
+  queueEnteredCount: number; // заехали именно из очереди
+  totalQueueWaitForEntered: number; // суммарное ожидание заехавших из очереди
+  maxActualQueueLength: number; // макс. фактическая длина очереди
+  revenue: number; // полученный доход (завершённые стоянки)
+  occupiedSpotSeconds: number;
+  totalSpotSeconds: number;
 }
 
-const INITIAL_SPOTS = 3;
-const BUILD_COST_PER_SPOT = 100; // разовая стоимость создания доп. места (₽)
-const MAINTENANCE_COST_PER_SEC = 20; // содержание 1 места в секунду (₽)
-const REVENUE_PER_CAR = 300; // доход с 1 обслуженной машины (₽)
+function loadSettings(): SimulationSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
 
-function createSpots(count: number): ParkingSpot[] {
-  return Array.from({ length: count }, (_, idx) => ({
+function getModeAtTime(sec: number, settings: SimulationSettings): TrafficMode {
+  if (!settings.rushHourEnabled) return 'normal';
+  const cycle = settings.normalDurationSec + settings.rushDurationSec;
+  const posInCycle = sec % cycle;
+  return posInCycle < settings.normalDurationSec ? 'normal' : 'rush';
+}
+
+function getIntervalForMode(mode: TrafficMode, settings: SimulationSettings): number {
+  return mode === 'rush' ? settings.rushIntervalSec : settings.normalIntervalSec;
+}
+
+function randomStay(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function createInitialSimState(settings: SimulationSettings): SimState {
+  const spots: ParkingSpot[] = Array.from({ length: settings.spotsCount }, (_, idx) => ({
     id: idx + 1,
+    carId: null,
     remainingSeconds: 0,
+    totalStaySeconds: 0,
   }));
+
+  // Первая машина приезжает в момент запуска (t = 0)
+  let nextCarId = 1;
+  let acceptedCount = 0;
+  let entryRejectedCount = 0;
+  const queue: QueuedCar[] = [];
+
+  if (spots.length > 0) {
+    const stay = randomStay(settings.minStaySec, settings.maxStaySec);
+    spots[0] = {
+      id: 1,
+      carId: nextCarId++,
+      remainingSeconds: stay,
+      totalStaySeconds: stay,
+    };
+    acceptedCount = 1;
+  } else if (settings.maxQueueLength > 0) {
+    queue.push({ id: nextCarId++, waitedSeconds: 0 });
+  } else {
+    entryRejectedCount = 1;
+  }
+
+  const initialMode = getModeAtTime(0, settings);
+  const nextArrivalSec = getIntervalForMode(initialMode, settings);
+
+  return {
+    elapsedSec: 0,
+    nextArrivalSec,
+    nextCarId,
+    spots,
+    queue,
+    acceptedCount,
+    completedCount: 0,
+    entryRejectedCount,
+    queueLeftCount: 0,
+    queueEnteredCount: 0,
+    totalQueueWaitForEntered: 0,
+    maxActualQueueLength: queue.length,
+    revenue: 0,
+    occupiedSpotSeconds: 0,
+    totalSpotSeconds: 0,
+  };
+}
+
+function validateSettings(draft: SimulationSettings): string | null {
+  const positiveInts: [number, string][] = [
+    [draft.spotsCount, 'Количество мест'],
+    [draft.minStaySec, 'Минимальное время стоянки'],
+    [draft.maxStaySec, 'Максимальное время стоянки'],
+    [draft.maxWaitSec, 'Максимальное время ожидания'],
+    [draft.normalDurationSec, 'Длительность обычного режима'],
+    [draft.normalIntervalSec, 'Интервал приезда в обычном режиме'],
+    [draft.rushDurationSec, 'Длительность часа пик'],
+    [draft.rushIntervalSec, 'Интервал приезда в час пик'],
+    [draft.simulationDurationSec, 'Продолжительность моделирования'],
+  ];
+
+  for (const [val, label] of positiveInts) {
+    if (!Number.isInteger(val) || val < 1) {
+      return `Поле «${label}» должно быть целым числом больше 0.`;
+    }
+  }
+
+  if (!Number.isInteger(draft.maxQueueLength) || draft.maxQueueLength < 0) {
+    return 'Максимальная длина очереди должна быть целым неотрицательным числом (0 отключает очередь).';
+  }
+
+  const nonNegativeMoney: [number, string][] = [
+    [draft.buildCostPerSpot, 'Стоимость создания места'],
+    [draft.maintenanceCostPerSec, 'Стоимость содержания места'],
+    [draft.ratePerSec, 'Тариф за секунду стоянки'],
+  ];
+
+  for (const [val, label] of nonNegativeMoney) {
+    if (!Number.isFinite(val) || val < 0) {
+      return `Поле «${label}» не может быть отрицательным.`;
+    }
+  }
+
+  if (draft.minStaySec > draft.maxStaySec) {
+    return 'Минимальное время стоянки не должно превышать максимальное.';
+  }
+
+  return null;
 }
 
 export function App() {
-  const [spots, setSpots] = useState<ParkingSpot[]>(() => createSpots(INITIAL_SPOTS));
-  const [isRunning, setIsRunning] = useState<boolean>(true);
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('simulation');
+  const [settings, setSettings] = useState<SimulationSettings>(loadSettings);
+  const [draft, setDraft] = useState<SimulationSettings>(loadSettings);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saveSuccess, setSaveSuccess] = useState<boolean>(false);
 
-  // Метрики трафика
-  const [servedCount, setServedCount] = useState<number>(0);
-  const [rejectedCount, setRejectedCount] = useState<number>(0);
-  const [occupiedSpotSeconds, setOccupiedSpotSeconds] = useState<number>(0);
-  const [totalSpotSeconds, setTotalSpotSeconds] = useState<number>(0);
+  const [sim, setSim] = useState<SimState>(() => createInitialSimState(loadSettings()));
+  const [isRunning, setIsRunning] = useState<boolean>(false);
 
-  // Накопленные расходы на содержание и разовое строительство доп. мест
-  const [maintenanceCost, setMaintenanceCost] = useState<number>(0);
-  const [constructionCost, setConstructionCost] = useState<number>(0);
+  const isFinished = sim.elapsedSec >= settings.simulationDurationSec;
 
   useEffect(() => {
-    if (!isRunning) return;
+    if (!isRunning || isFinished) return;
 
     const timerId = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-
-      setSpots((prevSpots) => {
-        // 1. Уменьшаем таймер на 1 секунду у занятых мест
-        const updated = prevSpots.map((spot) => ({
-          ...spot,
-          remainingSeconds: Math.max(0, spot.remainingSeconds - 1),
-        }));
-
-        // 2. Каждую секунду приезжает новая машина — ищем первое свободное место
-        const freeIndex = updated.findIndex((spot) => spot.remainingSeconds === 0);
-
-        if (freeIndex !== -1) {
-          const stayDuration = Math.floor(Math.random() * 6) + 5; // 5..10 секунд
-          updated[freeIndex] = {
-            ...updated[freeIndex],
-            remainingSeconds: stayDuration,
-          };
-          setServedCount((prev) => prev + 1);
-        } else {
-          setRejectedCount((prev) => prev + 1);
+      setSim((prev) => {
+        if (prev.elapsedSec >= settings.simulationDurationSec) {
+          return prev;
         }
 
-        // 3. Считаем загруженность и затраты на содержание за текущую секунду
-        const currentlyOccupied = updated.filter((s) => s.remainingSeconds > 0).length;
-        setOccupiedSpotSeconds((prev) => prev + currentlyOccupied);
-        setTotalSpotSeconds((prev) => prev + updated.length);
-        setMaintenanceCost((prev) => prev + updated.length * MAINTENANCE_COST_PER_SEC);
+        const t = prev.elapsedSec + 1;
+        const spots = prev.spots.map((s) => ({ ...s }));
+        let queue = prev.queue.map((q) => ({ ...q }));
 
-        return updated;
+        let {
+          nextCarId,
+          nextArrivalSec,
+          acceptedCount,
+          completedCount,
+          entryRejectedCount,
+          queueLeftCount,
+          queueEnteredCount,
+          totalQueueWaitForEntered,
+          maxActualQueueLength,
+          revenue,
+          occupiedSpotSeconds,
+          totalSpotSeconds,
+        } = prev;
+
+        // 1. Обработка выездов и начисление посекундной оплаты
+        for (let i = 0; i < spots.length; i++) {
+          if (spots[i].carId !== null) {
+            spots[i].remainingSeconds -= 1;
+            if (spots[i].remainingSeconds <= 0) {
+              revenue += spots[i].totalStaySeconds * settings.ratePerSec;
+              completedCount += 1;
+              spots[i].carId = null;
+              spots[i].remainingSeconds = 0;
+              spots[i].totalStaySeconds = 0;
+            }
+          }
+        }
+
+        // 2. Заезд из очереди (первой заезжает машина, которая дольше всех ждёт)
+        for (let i = 0; i < spots.length; i++) {
+          if (spots[i].carId === null && queue.length > 0) {
+            const nextInQueue = queue.shift()!;
+            const stay = randomStay(settings.minStaySec, settings.maxStaySec);
+            spots[i].carId = nextInQueue.id;
+            spots[i].remainingSeconds = stay;
+            spots[i].totalStaySeconds = stay;
+
+            acceptedCount += 1;
+            queueEnteredCount += 1;
+            totalQueueWaitForEntered += nextInQueue.waitedSeconds;
+          }
+        }
+
+        // 3. Обновление ожидания оставшихся в очереди и уход при истечении maxWaitSec
+        const remainingQueue: QueuedCar[] = [];
+        for (const car of queue) {
+          const newWait = car.waitedSeconds + 1;
+          if (newWait >= settings.maxWaitSec) {
+            queueLeftCount += 1;
+          } else {
+            remainingQueue.push({ ...car, waitedSeconds: newWait });
+          }
+        }
+        queue = remainingQueue;
+
+        // 4. Приезд новой машины по расписанию текущего режима
+        if (t >= nextArrivalSec) {
+          const arrivingCarId = nextCarId++;
+          const freeSpotIdx = spots.findIndex((s) => s.carId === null);
+
+          if (freeSpotIdx !== -1) {
+            const stay = randomStay(settings.minStaySec, settings.maxStaySec);
+            spots[freeSpotIdx].carId = arrivingCarId;
+            spots[freeSpotIdx].remainingSeconds = stay;
+            spots[freeSpotIdx].totalStaySeconds = stay;
+            acceptedCount += 1;
+          } else if (queue.length < settings.maxQueueLength) {
+            queue.push({ id: arrivingCarId, waitedSeconds: 0 });
+          } else {
+            entryRejectedCount += 1;
+          }
+
+          // Интервал до следующего приезда определяется режимом в момент этого приезда
+          const currentMode = getModeAtTime(t, settings);
+          nextArrivalSec = t + getIntervalForMode(currentMode, settings);
+        }
+
+        if (queue.length > maxActualQueueLength) {
+          maxActualQueueLength = queue.length;
+        }
+
+        const currentlyOccupied = spots.filter((s) => s.carId !== null).length;
+        occupiedSpotSeconds += currentlyOccupied;
+        totalSpotSeconds += spots.length;
+
+        return {
+          elapsedSec: t,
+          nextArrivalSec,
+          nextCarId,
+          spots,
+          queue,
+          acceptedCount,
+          completedCount,
+          entryRejectedCount,
+          queueLeftCount,
+          queueEnteredCount,
+          totalQueueWaitForEntered,
+          maxActualQueueLength,
+          revenue,
+          occupiedSpotSeconds,
+          totalSpotSeconds,
+        };
       });
     }, 1000);
 
-    return () => {
-      window.clearInterval(timerId);
-    };
-  }, [isRunning]);
+    return () => window.clearInterval(timerId);
+  }, [isRunning, isFinished, settings]);
 
-  const handleAddSpot = () => {
-    setSpots((prev) => [
-      ...prev,
-      { id: prev.length + 1, remainingSeconds: 0 },
-    ]);
-    setConstructionCost((prev) => prev + BUILD_COST_PER_SPOT);
-  };
+  // Автоматическая остановка по достижении продолжительности моделирования
+  useEffect(() => {
+    if (isFinished && isRunning) {
+      setIsRunning(false);
+    }
+  }, [isFinished, isRunning]);
 
-  const handleRemoveSpot = () => {
-    if (spots.length <= 1) return;
-    setSpots((prev) => prev.slice(0, -1));
-  };
-
-  const handleReset = () => {
+  const handleRestartSimulation = () => {
     setIsRunning(false);
-    setSpots(createSpots(INITIAL_SPOTS));
-    setElapsedSeconds(0);
-    setServedCount(0);
-    setRejectedCount(0);
-    setOccupiedSpotSeconds(0);
-    setTotalSpotSeconds(0);
-    setMaintenanceCost(0);
-    setConstructionCost(0);
+    setSim(createInitialSimState(settings));
   };
 
-  // Финансовые и эксплуатационные расчёты
-  const revenue = servedCount * REVENUE_PER_CAR;
-  const totalExpenses = maintenanceCost + constructionCost;
-  const netProfit = revenue - totalExpenses;
+  const handleSaveSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    const errorMsg = validateSettings(draft);
+    if (errorMsg) {
+      setFormError(errorMsg);
+      setSaveSuccess(false);
+      return;
+    }
+
+    setFormError(null);
+    setSaveSuccess(true);
+    setSettings(draft);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(draft));
+    setIsRunning(false);
+    setSim(createInitialSimState(draft));
+  };
+
+  const handleResetSettings = () => {
+    setDraft(DEFAULT_SETTINGS);
+    setSettings(DEFAULT_SETTINGS);
+    setFormError(null);
+    setSaveSuccess(true);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_SETTINGS));
+    setIsRunning(false);
+    setSim(createInitialSimState(DEFAULT_SETTINGS));
+  };
+
+  const updateNumField = (field: keyof SimulationSettings, rawValue: string) => {
+    setSaveSuccess(false);
+    const parsed = rawValue === '' ? 0 : Number(rawValue);
+    setDraft((prev) => ({ ...prev, [field]: parsed }));
+  };
+
+  const currentMode = getModeAtTime(sim.elapsedSec, settings);
+  const carsOnParkingNow = sim.spots.filter((s) => s.carId !== null).length;
+
+  const pendingUnpaidAmount = sim.spots.reduce((sum, spot) => {
+    if (spot.carId === null) return sum;
+    const elapsedOnSpot = spot.totalStaySeconds - spot.remainingSeconds;
+    return sum + elapsedOnSpot * settings.ratePerSec;
+  }, 0);
+
+  const buildCosts = settings.buildCostPerSpot * settings.spotsCount;
+  const maintenanceCosts = settings.maintenanceCostPerSec * settings.spotsCount * sim.elapsedSec;
+  const totalExpenses = buildCosts + maintenanceCosts;
+  const netProfit = sim.revenue - totalExpenses;
+
   const occupancyRate =
-    totalSpotSeconds > 0 ? ((occupiedSpotSeconds / totalSpotSeconds) * 100).toFixed(1) : '0.0';
+    sim.totalSpotSeconds > 0
+      ? ((sim.occupiedSpotSeconds / sim.totalSpotSeconds) * 100).toFixed(1)
+      : '0.0';
+
+  const avgQueueWait =
+    sim.queueEnteredCount > 0
+      ? (sim.totalQueueWaitForEntered / sim.queueEnteredCount).toFixed(1)
+      : '0.0';
 
   return (
     <div className="container">
@@ -113,128 +357,282 @@ export function App() {
         <div>
           <h1>Симулятор парковочного сервиса</h1>
           <p className="subtitle">
-            Поток: 1 авто/сек • Стоянка: 5–10 сек • Доход: 300 ₽/авто • Содержание: 20 ₽/сек за место
+            Очередь на въезд • Часы пик • Посекундный тариф {settings.ratePerSec} ₽/сек
           </p>
         </div>
-        <div className="timer-badge">Время работы: {elapsedSeconds} сек.</div>
+        <div className="tabs">
+          <button
+            type="button"
+            className={activeTab === 'simulation' ? 'tab-btn active' : 'tab-btn'}
+            onClick={() => setActiveTab('simulation')}
+          >
+            Парковка и результаты
+          </button>
+          <button
+            type="button"
+            className={activeTab === 'settings' ? 'tab-btn active' : 'tab-btn'}
+            onClick={() => setActiveTab('settings')}
+          >
+            Настройки
+          </button>
+        </div>
       </header>
 
-      <section className="controls-bar">
-        <button
-          type="button"
-          className={isRunning ? 'btn btn-warn' : 'btn btn-primary'}
-          onClick={() => setIsRunning((prev) => !prev)}
-        >
-          {isRunning ? 'Пауза' : 'Старт симуляции'}
-        </button>
-
-        <button type="button" className="btn btn-success" onClick={handleAddSpot}>
-          + Добавить место (+100 ₽)
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={handleRemoveSpot}
-          disabled={spots.length <= 1}
-        >
-          − Убрать место
-        </button>
-
-        <button type="button" className="btn btn-danger" onClick={handleReset}>
-          Сбросить (3 места)
-        </button>
-      </section>
-
-      <section className="metrics-grid">
-        <div className="card">
-          <h3>Трафик и загрузка</h3>
-          <div className="metric-row">
-            <span>Всего мест на парковке:</span>
-            <strong>{spots.length} шт.</strong>
-          </div>
-          <div className="metric-row">
-            <span>Обслужено машин:</span>
-            <strong className="text-green">{servedCount}</strong>
-          </div>
-          <div className="metric-row">
-            <span>Количество отказов:</span>
-            <strong className="text-red">{rejectedCount}</strong>
-          </div>
-          <div className="metric-row">
-            <span>Загруженность парковки:</span>
-            <strong>{occupancyRate}%</strong>
-          </div>
-        </div>
-
-        <div className="card">
-          <h3>Финансовые показатели</h3>
-          <div className="metric-row">
-            <span>Выручка (300 ₽ × {servedCount}):</span>
-            <strong className="text-green">+{revenue.toLocaleString('ru-RU')} ₽</strong>
-          </div>
-          <div className="metric-row">
-            <span>Содержание мест (20 ₽/сек):</span>
-            <span>−{maintenanceCost.toLocaleString('ru-RU')} ₽</span>
-          </div>
-          <div className="metric-row">
-            <span>Строительство доп. мест:</span>
-            <span>−{constructionCost.toLocaleString('ru-RU')} ₽</span>
-          </div>
-          <div className="metric-row total-row">
-            <span>Чистая прибыль:</span>
-            <strong className={netProfit >= 0 ? 'text-green' : 'text-red'}>
-              {netProfit >= 0 ? '+' : ''}
-              {netProfit.toLocaleString('ru-RU')} ₽
-            </strong>
-          </div>
-        </div>
-      </section>
-
-      <section className="card spots-section">
-        <h2>Состояние парковочных мест ({spots.length})</h2>
-        <div className="spots-grid">
-          {spots.map((spot) => {
-            const isOccupied = spot.remainingSeconds > 0;
-            return (
-              <div
-                key={spot.id}
-                className={`spot-box ${isOccupied ? 'spot-occupied' : 'spot-free'}`}
+      {activeTab === 'simulation' ? (
+        <>
+          <section className="status-banner">
+            <div className="controls-bar">
+              <button
+                type="button"
+                className={isRunning ? 'btn btn-warn' : 'btn btn-primary'}
+                onClick={() => setIsRunning((prev) => !prev)}
+                disabled={isFinished}
               >
-                <div className="spot-title">Место №{spot.id}</div>
-                <div className="spot-status">
-                  {isOccupied ? `Занято (осталось ${spot.remainingSeconds} сек.)` : 'Свободно'}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
+                {isRunning ? 'Пауза' : sim.elapsedSec === 0 ? 'Запустить' : 'Продолжить'}
+              </button>
 
-      <section className="card analysis-box">
-        <h2>Экономический вывод: оптимальное количество мест</h2>
-        <p>
-          При интенсивности потока <strong>1 машина/сек</strong> и среднем времени стоянки{' '}
-          <strong>7,5 сек</strong> (среднее между 5 и 10 сек) по формуле Литтла системе требуется{' '}
-          <strong>7–8 парковочных мест</strong>:
-        </p>
-        <ul>
-          <li>
-            <strong>При 3 местах:</strong> парковка обслуживает только ~0,4 машины/сек (выручка ~120
-            ₽/сек − содержание 60 ₽/сек = <strong>+60 ₽/сек</strong>), теряя 60% клиентов из-за
-            отказов.
-          </li>
-          <li>
-            <strong>При 7–8 местах:</strong> отказы сводятся к минимуму, обслуживается ~0,9–0,98
-            машины/сек (выручка ~285 ₽/сек − содержание 160 ₽/сек = <strong>+125 ₽/сек</strong>),
-            а разовая постройка 5 доп. мест (500 ₽) окупается за ~8 секунд работы.
-          </li>
-          <li>
-            <strong>Свыше 10 мест:</strong> новые места почти всегда простаивают, а каждое лишнее
-            место уменьшает чистую прибыль на 20 ₽/сек.
-          </li>
-        </ul>
-      </section>
+              <button type="button" className="btn btn-secondary" onClick={handleRestartSimulation}>
+                Новая симуляция
+              </button>
+            </div>
+
+            <div className="badges-row">
+              <span className={`mode-badge ${currentMode === 'rush' ? 'mode-rush' : 'mode-normal'}`}>
+                Режим:{' '}
+                {!settings.rushHourEnabled
+                  ? `Постоянный (интервал ${settings.normalIntervalSec} сек.)`
+                  : currentMode === 'rush'
+                    ? `Час пик (интервал ${settings.rushIntervalSec} сек.)`
+                    : `Обычный (интервал ${settings.normalIntervalSec} сек.)`}
+              </span>
+
+              <span className="timer-badge">
+                Время: {sim.elapsedSec} / {settings.simulationDurationSec} сек.
+                {isFinished && ' (Завершено)'}
+              </span>
+            </div>
+          </section>
+
+          <section className="metrics-grid">
+            <div className="card">
+              <h3>Трафик и очередь</h3>
+              <div className="metric-row">
+                <span>Принято машин на парковку:</span>
+                <strong>{sim.acceptedCount}</strong>
+              </div>
+              <div className="metric-row">
+                <span>Завершили стоянку (оплатили):</span>
+                <strong className="text-green">{sim.completedCount}</strong>
+              </div>
+              <div className="metric-row">
+                <span>Отказы при въезде (очередь полна):</span>
+                <strong className="text-red">{sim.entryRejectedCount}</strong>
+              </div>
+              <div className="metric-row">
+                <span>Ушли из очереди (истекло ожидание):</span>
+                <strong className="text-amber">{sim.queueLeftCount}</strong>
+              </div>
+              <div className="metric-row">
+                <span>Среднее ожидание заехавших из очереди:</span>
+                <strong>{avgQueueWait} сек.</strong>
+              </div>
+              <div className="metric-row">
+                <span>Макс. фактическая длина очереди:</span>
+                <strong>
+                  {sim.maxActualQueueLength} / {settings.maxQueueLength}
+                </strong>
+              </div>
+              <div className="metric-row">
+                <span>Загруженность парковки:</span>
+                <strong>{occupancyRate}%</strong>
+              </div>
+              <div className="metric-row">
+                <span>Сейчас на парковке / в очереди:</span>
+                <strong>
+                  {carsOnParkingNow} авто / {sim.queue.length} авто
+                </strong>
+              </div>
+            </div>
+
+            <div className="card">
+              <h3>Финансовые показатели</h3>
+              <div className="metric-row">
+                <span>Полученный доход (завершённые):</span>
+                <strong className="text-green">+{sim.revenue.toLocaleString('ru-RU')} ₽</strong>
+              </div>
+              <div className="metric-row">
+                <span>Накоплено на парковке (ещё не оплачено):</span>
+                <strong className="text-amber">
+                  {pendingUnpaidAmount.toLocaleString('ru-RU')} ₽
+                </strong>
+              </div>
+              <div className="metric-row">
+                <span>
+                  Создание мест ({settings.buildCostPerSpot} ₽ × {settings.spotsCount}):
+                </span>
+                <span>−{buildCosts.toLocaleString('ru-RU')} ₽</span>
+              </div>
+              <div className="metric-row">
+                <span>
+                  Содержание ({settings.maintenanceCostPerSec} ₽ × {settings.spotsCount} ×{' '}
+                  {sim.elapsedSec}с):
+                </span>
+                <span>−{maintenanceCosts.toLocaleString('ru-RU')} ₽</span>
+              </div>
+              <div className="metric-row">
+                <span>Общие затраты:</span>
+                <span>−{totalExpenses.toLocaleString('ru-RU')} ₽</span>
+              </div>
+              <div className="metric-row total-row">
+                <span>Чистая прибыль (Доход − Затраты):</span>
+                <strong className={netProfit >= 0 ? 'text-green' : 'text-red'}>
+                  {netProfit >= 0 ? '+' : ''}
+                  {netProfit.toLocaleString('ru-RU')} ₽
+                </strong>
+              </div>
+            </div>
+          </section>
+
+          <section className="card">
+            <h2>
+              Очередь на въезд ({sim.queue.length} / {settings.maxQueueLength})
+            </h2>
+            {settings.maxQueueLength === 0 ? (
+              <p className="empty-text">Очередь отключена в настройках (длина = 0).</p>
+            ) : sim.queue.length === 0 ? (
+              <p className="empty-text">Очередь пуста — свободный въезд.</p>
+            ) : (
+              <div className="queue-list">
+                {sim.queue.map((car, index) => (
+                  <div key={car.id} className="queue-chip">
+                    <span className="queue-pos">#{index + 1}</span>
+                    <span>Авто №{car.id}</span>
+                    <span className="queue-wait">
+                      ждёт {car.waitedSeconds} / {settings.maxWaitSec} сек.
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="card">
+            <h2>Парковочные места ({sim.spots.length})</h2>
+            <div className="spots-grid">
+              {sim.spots.map((spot) => {
+                const isOccupied = spot.carId !== null;
+                const elapsedOnSpot = isOccupied
+                  ? spot.totalStaySeconds - spot.remainingSeconds
+                  : 0;
+                return (
+                  <div
+                    key={spot.id}
+                    className={`spot-box ${isOccupied ? 'spot-occupied' : 'spot-free'}`}
+                  >
+                    <div className="spot-title">
+                      Место №{spot.id} {isOccupied && `(Авто №${spot.carId})`}
+                    </div>
+                    <div className="spot-status">
+                      {isOccupied
+                        ? `Занято (осталось ${spot.remainingSeconds} сек., начислено ${
+                            elapsedOnSpot * settings.ratePerSec
+                          } ₽)`
+                        : 'Свободно'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </>
+      ) : (
+        <section className="card">
+          <h2>Настройки моделирования</h2>
+          <p className="subtitle" style={{ marginBottom: '16px' }}>
+            Изменения сохраняются в браузере и применяются при запуске новой симуляции.
+          </p>
+
+          {formError && <div className="alert-error">{formError}</div>}
+          {saveSuccess && (
+            <div className="alert-success">
+ Настройки сохранены и применены! Перейдите на вкладку «Парковка и результаты» для
+              запуска.
+            </div>
+          )}
+
+          <form onSubmit={handleSaveSettings}>
+            <div className="form-grid">
+              {[
+                { key: 'spotsCount', label: 'Количество мест (шт.)' },
+                { key: 'simulationDurationSec', label: 'Продолжительность моделирования (сек.)' },
+                { key: 'minStaySec', label: 'Мин. время стоянки (сек.)' },
+                { key: 'maxStaySec', label: 'Макс. время стоянки (сек.)' },
+                { key: 'buildCostPerSpot', label: 'Стоимость создания места (₽)' },
+                { key: 'maintenanceCostPerSec', label: 'Содержание места (₽/сек)' },
+                { key: 'ratePerSec', label: 'Тариф стоянки (₽/сек)' },
+                { key: 'maxQueueLength', label: 'Макс. длина очереди (0 = выкл)' },
+                { key: 'maxWaitSec', label: 'Макс. ожидание в очереди (сек.)' },
+                { key: 'normalIntervalSec', label: 'Интервал приезда (обычный, сек.)' },
+              ].map((item) => (
+                <label key={item.key} className="field">
+                  <span>{item.label}</span>
+                  <input
+                    type="number"
+                    value={draft[item.key as keyof SimulationSettings] as number}
+                    onChange={(e) =>
+                      updateNumField(item.key as keyof SimulationSettings, e.target.value)
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="rush-box">
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={draft.rushHourEnabled}
+                  onChange={(e) => {
+                    setSaveSuccess(false);
+                    setDraft((prev) => ({ ...prev, rushHourEnabled: e.target.checked }));
+                  }}
+                />
+                <span>Включить чередование с часами пик</span>
+              </label>
+
+              {draft.rushHourEnabled && (
+                <div className="form-grid" style={{ marginTop: '12px' }}>
+                  {[
+                    { key: 'normalDurationSec', label: 'Длительность обычного режима (сек.)' },
+                    { key: 'rushDurationSec', label: 'Длительность часа пик (сек.)' },
+                    { key: 'rushIntervalSec', label: 'Интервал приезда в час пик (сек.)' },
+                  ].map((item) => (
+                    <label key={item.key} className="field">
+                      <span>{item.label}</span>
+                      <input
+                        type="number"
+                        value={draft[item.key as keyof SimulationSettings] as number}
+                        onChange={(e) =>
+                          updateNumField(item.key as keyof SimulationSettings, e.target.value)
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="controls-bar" style={{ marginTop: '20px', marginBottom: 0 }}>
+              <button type="submit" className="btn btn-primary">
+                Сохранить и применить
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={handleResetSettings}>
+                Сбросить к исходным
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
     </div>
   );
 }
